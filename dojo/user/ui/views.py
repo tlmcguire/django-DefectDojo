@@ -44,6 +44,7 @@ from dojo.forms import (
 from dojo.labels import get_labels
 from dojo.middleware import set_language_cookie
 from dojo.models import Alerts, Dojo_User, Product, Product_Type, UserContactInfo
+from dojo.system_settings.behaviour import get_setting as get_behaviour_setting
 from dojo.user import email_ownership
 from dojo.user.authentication import reset_token_for_user, revoke_api_token, token_expires_at
 from dojo.user.ui.filters import UserFilter
@@ -54,7 +55,7 @@ from dojo.user.ui.forms import (
     EditDojoUserForm,
     UserContactInfoForm,
 )
-from dojo.user.utils import user_may_delete_account
+from dojo.user.utils import delete_preview_label, user_may_delete_account
 from dojo.utils import (
     add_breadcrumb,
     get_page_items,
@@ -114,7 +115,7 @@ class DojoLoginView(LoginView):
 
 def api_v2_key(request):
     # This check should not be necessary because url should not be in 'urlpatterns' but we never know
-    if not settings.API_TOKENS_ENABLED:
+    if not get_behaviour_setting("API_TOKENS_ENABLED"):
         raise PermissionDenied
     api_key = ""
     form = APIKeyForm(instance=request.user)
@@ -125,21 +126,24 @@ def api_v2_key(request):
                 reset_token_for_user(acting_user=request.user, target_user=request.user, allow_self_reset=True)
             except (RFPermissionDenied, RFValidationError) as e:
                 messages.add_message(request,
-                                    messages.ERROR,
-                                    _("API Key generation failed: %s") % str(e),
-                                    extra_tags="alert-danger")
+                                     messages.ERROR,
+                                     _("API Key generation failed: %s") % str(e),
+                                     extra_tags="alert-danger")
             else:
                 messages.add_message(request,
-                                    messages.SUCCESS,
-                                    _("API Key generated successfully."),
-                                    extra_tags="alert-success")
-        else:
-            raise PermissionDenied
-    else:
-        try:
-            api_key = Token.objects.get(user=request.user)
-        except Token.DoesNotExist:
-            api_key = Token.objects.create(user=request.user)
+                                     messages.SUCCESS,
+                                     _("API Key generated successfully."),
+                                     extra_tags="alert-success")
+            # Always redirect after a validated POST (even when the reset failed, the
+            # flash message above carries the reason): the follow-up GET loads and
+            # displays the token that was just written, and a browser refresh repeats
+            # a harmless GET instead of generating yet another key (#14933).
+            return HttpResponseRedirect(reverse("api_v2_key"))
+        raise PermissionDenied
+    try:
+        api_key = Token.objects.get(user=request.user)
+    except Token.DoesNotExist:
+        api_key = Token.objects.create(user=request.user)
     add_breadcrumb(title=_("API Key"), top_level=True, request=request)
 
     # Show the effective expiry (explicit override, else the instance-wide default measured from
@@ -227,7 +231,7 @@ def alerts_json(request, limit=None):
 
 
 def alertcount(request):
-    if not settings.DISABLE_ALERT_COUNTER:
+    if not get_behaviour_setting("DISABLE_ALERT_COUNTER"):
         count = Alerts.objects.filter(user_id=request.user).count()
         return JsonResponse({"count": count})
     return JsonResponse({"count": 0})
@@ -235,7 +239,7 @@ def alertcount(request):
 
 def alertcount_text(request):
     """Return alert count as plain text for htmx polling."""
-    count = Alerts.objects.filter(user_id=request.user).count() if not settings.DISABLE_ALERT_COUNTER else 0
+    count = Alerts.objects.filter(user_id=request.user).count() if not get_behaviour_setting("DISABLE_ALERT_COUNTER") else 0
     return HttpResponse(str(count), content_type="text/plain")
 
 
@@ -518,35 +522,36 @@ def delete_user(request, uid):
                              extra_tags="alert-danger")
         return HttpResponseRedirect(reverse("edit_user", args=(user.id,)))
 
+    if not user_may_delete_account(request.user, user):
+        messages.add_message(request,
+                             messages.ERROR,
+                             _("Only superusers are allowed to delete superusers or staff users. User was not removed."),
+                             extra_tags="alert-danger")
+        return HttpResponseRedirect(reverse("view_user", args=(user.id,)))
+
     if request.method == "POST":
         if "id" in request.POST and str(user.id) == request.POST["id"]:
             form = DeleteUserForm(request.POST, instance=user)
             if form.is_valid():
-                if not user_may_delete_account(request.user, user):
+                try:
+                    user.delete()
                     messages.add_message(request,
-                                        messages.ERROR,
-                                        _("Only superusers are allowed to delete superusers or staff users. User was not removed."),
-                                        extra_tags="alert-danger")
-                else:
-                    try:
-                        user.delete()
-                        messages.add_message(request,
-                                            messages.SUCCESS,
-                                            _("User and relationships removed."),
-                                            extra_tags="alert-success")
-                    except RestrictedError as err:
-                        messages.add_message(request,
-                                            messages.WARNING,
-                                            _("User cannot be deleted: %(error)s") % {"error": restricted_delete_reason(err)},
-                                            extra_tags="alert-warning")
-                    return HttpResponseRedirect(reverse("users"))
+                                         messages.SUCCESS,
+                                         _("User and relationships removed."),
+                                         extra_tags="alert-success")
+                except RestrictedError as err:
+                    messages.add_message(request,
+                                         messages.WARNING,
+                                         _("User cannot be deleted: %(error)s") % {"error": restricted_delete_reason(err)},
+                                         extra_tags="alert-warning")
+                return HttpResponseRedirect(reverse("users"))
 
     rels = ["Previewing the relationships has been disabled.", ""]
     display_preview = get_setting("DELETE_PREVIEW")
     if display_preview:
         collector = NestedObjects(using=DEFAULT_DB_ALIAS)
         collector.collect([user])
-        rels = collector.nested()
+        rels = collector.nested(delete_preview_label)
 
     add_breadcrumb(title=_("Delete User"), top_level=False, request=request)
     return render(request, "dojo/delete_user.html",
@@ -664,7 +669,7 @@ def account_email_allowed(kind, to_email):
     The forms answer the same way whether or not a message is sent, so an address that has
     reached the limit just stops receiving mail for the rest of the window.
     """
-    limit = settings.ACCOUNT_RECOVERY_EMAILS_PER_HOUR
+    limit = get_behaviour_setting("ACCOUNT_RECOVERY_EMAILS_PER_HOUR")
     if limit <= 0:
         return True
     key = "dojo:account-email:" + salted_hmac(f"dojo.account-email.{kind}", (to_email or "").lower()).hexdigest()
